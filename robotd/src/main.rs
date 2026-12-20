@@ -36,6 +36,7 @@ mod sound;
 mod theremin;
 mod vetbook;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -64,9 +65,9 @@ type PowerOff = Arc<dyn Fn() + Send + Sync>;
 
 /// Model API version this build implements (`updater-design.md` §5.5). Bump when the
 /// sensor-input / actuator-output contract a model sees changes.
-// API 2 adds explicit recurrent state; API 3 the mouth family (obs[1,65] -> actions[1,15], the
-// mouth a policy joint). API 1 and 2 models remain supported.
-const MODEL_API: u32 = 3;
+// API 2 added explicit recurrent state, API 3 the mouth family (65 observations and 15
+// actions), and API 4 the local BeyondMimic walk skill with absolute joint targets.
+const MODEL_API: u32 = 4;
 
 /// Socket mode. Same reasoning as `updaterd`'s: the group decides who may ask.
 const SOCKET_MODE: u32 = 0o660;
@@ -516,11 +517,13 @@ struct PolicyNames {
     /// `Ok(None)` for none, and `Err` with why for an entry whose range is malformed, which
     /// refuses every command for that skill. See [`params::SkillDef::command_range`].
     command_ranges: Vec<Result<Option<params::CommandRange>, String>>,
+    /// Determined by the loaded graph, even when the owner gives the skill a different name.
+    rate_refusals: BTreeMap<String, &'static str>,
 }
 
 impl PolicyNames {
     /// The names for `policy`, or all-`None` when no policy is wanted.
-    fn of(policy: &params::ResolvedPolicy) -> Self {
+    fn of(policy: &params::ResolvedPolicy, controller: Option<&Controller>) -> Self {
         if !policy.enabled {
             return Self::default();
         }
@@ -531,6 +534,15 @@ impl PolicyNames {
             sitstand: name(&policy.sitstand),
             ground_pick: name(&policy.ground_pick),
             skills: policy.skills.iter().map(|s| s.name.clone()).collect(),
+            rate_refusals: policy
+                .skills
+                .iter()
+                .enumerate()
+                .filter_map(|(index, skill)| {
+                    let reason = controller?.skill_rate_refusal(index)?;
+                    Some((skill.name.clone(), reason))
+                })
+                .collect(),
             seated: policy
                 .skills
                 .iter()
@@ -759,7 +771,14 @@ fn drop_unloadable_overrides(
     policy_params: &mut params::PolicyParams,
     errors: &mut OverrideErrors,
 ) {
-    drop_unloadable_overrides_with(policy_params, errors, duck_control::policy::validate)
+    // A clip can drive a named skill, but must still be rejected in a gait slot.
+    drop_unloadable_overrides_with(policy_params, errors, |path, skill| {
+        if skill {
+            duck_control::policy::validate_skill(path).map(drop)
+        } else {
+            duck_control::policy::validate(path)
+        }
+    })
 }
 
 /// Where the mouth is wanted, as a servo angle — the one answer a mouth-family policy's command
@@ -780,7 +799,7 @@ fn mouth_wanted(theremin: Option<f64>, chorale: Option<f64>, open: f64) -> f64 {
 fn drop_unloadable_overrides_with(
     policy_params: &mut params::PolicyParams,
     errors: &mut OverrideErrors,
-    validate: impl Fn(&std::path::Path) -> Result<(), PolicyError>,
+    validate: impl Fn(&std::path::Path, bool) -> Result<(), PolicyError>,
 ) {
     if !policy_params.enabled {
         return;
@@ -811,7 +830,7 @@ fn drop_unloadable_overrides_with(
         let Some(path) = cfg.slot(slot) else {
             continue;
         };
-        let Err(e) = validate(path) else {
+        let Err(e) = validate(path, false) else {
             continue;
         };
         if e.path().is_none() {
@@ -843,7 +862,7 @@ fn drop_unloadable_overrides_with(
         if params::is_release_policy(&path, manifest.as_ref()) {
             continue;
         }
-        let Err(e) = validate(&path) else {
+        let Err(e) = validate(&path, true) else {
             continue;
         };
         if e.path().is_none() {
@@ -1141,7 +1160,7 @@ impl RobotState {
             policy_error: ArcSwapOption::empty(),
             policy_change_error: ArcSwapOption::empty(),
             config_error: params.user_layer_rejected.clone(),
-            policies: ArcSwap::from_pointee(PolicyNames::of(&params.policy.resolved())),
+            policies: ArcSwap::from_pointee(PolicyNames::of(&params.policy.resolved(), None)),
             policy_slots: ArcSwap::from_pointee(slot_report(
                 &params.policy,
                 &params.policy.resolved(),
@@ -2388,12 +2407,13 @@ fn load_change(
     mut candidate: params::PolicyParams,
     mut errors: OverrideErrors,
     limp_fall: bool,
+    control_period: Duration,
 ) -> Result<LoadedChange, String> {
     if matches!(change, intents::PolicyChange::Reload) {
         drop_unloadable_overrides(&mut candidate, &mut errors);
     }
     let cfg = candidate.resolved();
-    let controller = try_controller(&cfg, limp_fall).map_err(|e| e.to_string())?;
+    let controller = try_controller(&cfg, limp_fall, control_period).map_err(|e| e.to_string())?;
     Ok(LoadedChange {
         candidate,
         cfg,
@@ -2519,9 +2539,37 @@ fn candidate_params(
     Some(candidate)
 }
 
+/// The walk clip supplies its timing and absolute targets. Reject settings the graph
+/// cannot honor, both on registration and when reading a hand-edited configuration.
+fn check_walk_clip(skill: &params::SkillDef, duration: f64) -> Result<(), String> {
+    if !skill.duration.is_finite() || (skill.duration - duration).abs() > 0.00001 {
+        return Err(format!(
+            "{} needs the exported duration {duration} seconds",
+            skill.name
+        ));
+    }
+    if !skill.entry_pose.is_standing() {
+        return Err(format!("{} needs a standing start", skill.name));
+    }
+    if skill.command != [0.; 3]
+        || skill.command_min.is_some()
+        || skill.command_max.is_some()
+        || skill.unwind_s != 0.
+        || skill.params.action_scale.is_some()
+        || skill.params.gain_ratio.is_some()
+    {
+        return Err(format!(
+            "{} uses the clip's absolute targets and fixed gain and takes no command or unwind",
+            skill.name
+        ));
+    }
+    Ok(())
+}
+
 fn try_controller(
     policy_cfg: &params::ResolvedPolicy,
     limp_fall: bool,
+    control_period: Duration,
 ) -> Result<Option<Controller>, PolicyError> {
     if !policy_cfg.enabled {
         tracing::warn!("policy disabled; holding the startup pose");
@@ -2529,6 +2577,7 @@ fn try_controller(
     }
     {
         let tuning = Tuning {
+            control_period,
             action_scale: policy_cfg.action_scale,
             standing_action_scale: policy_cfg.standing_action_scale,
             standing_gain_ratio: policy_cfg.standing_gain_ratio,
@@ -2561,6 +2610,11 @@ fn try_controller(
         };
         match Policy::load(&paths, DEFAULT_STANDING_THRESHOLD) {
             Ok(mut policy) => {
+                for (index, skill) in skills.skills.iter().enumerate() {
+                    if let Some(duration) = policy.walk_clip_duration(index) {
+                        check_walk_clip(skill, duration).map_err(PolicyError::Inference)?;
+                    }
+                }
                 // Roller mode's standing slot, when it has one, is the walking gait kept for
                 // getting up (`[policy] roller_getup`) — command magnitude must never select it.
                 // In walk mode nothing reserves it: limp-fall hands back by *letting* the
@@ -2636,9 +2690,7 @@ fn load_mode(
     let cfg = policy_params.resolved();
     state.policy_error.store(None);
     *controller = build_controller(&cfg, limp_fall, state);
-    // Published together with the mode, and only after the load: a client that reads
-    // `robot.mode` and gets the new one must not then be told the old mode's networks.
-    state.policies.store(Arc::new(PolicyNames::of(&cfg)));
+    // build_controller publishes the new networks before a client can see the new mode.
     state.mode.store(mode_code(target), Ordering::Relaxed);
     state
         .policy_slots
@@ -2661,14 +2713,19 @@ fn build_controller(
     limp_fall: bool,
     state: &RobotState,
 ) -> Option<Controller> {
-    match try_controller(policy_cfg, limp_fall) {
-        Ok(controller) => controller,
-        Err(e) => {
-            tracing::error!(error = %e, "policy unavailable; holding the pose");
-            state.policy_error.store(Some(Arc::new(e.to_string())));
-            None
-        }
-    }
+    let controller =
+        match try_controller(policy_cfg, limp_fall, Duration::from_nanos(state.tick_ns)) {
+            Ok(controller) => controller,
+            Err(e) => {
+                tracing::error!(error = %e, "policy unavailable; holding the pose");
+                state.policy_error.store(Some(Arc::new(e.to_string())));
+                None
+            }
+        };
+    state
+        .policies
+        .store(Arc::new(PolicyNames::of(policy_cfg, controller.as_ref())));
+    controller
 }
 
 async fn control_loop<T: RobotIo>(
@@ -2696,7 +2753,9 @@ async fn control_loop<T: RobotIo>(
     // Republished, because `RobotState::new` built both from the file and the check above may
     // have dropped an override since. A client that asks before the first tick gets what this
     // loop is actually going to load, not what the file asked for.
-    state.policies.store(Arc::new(PolicyNames::of(&policy_cfg)));
+    state
+        .policies
+        .store(Arc::new(PolicyNames::of(&policy_cfg, None)));
     state.policy_slots.store(Arc::new(slot_report(
         &policy_params,
         &policy_cfg,
@@ -3742,12 +3801,19 @@ async fn control_loop<T: RobotIo>(
                 let load = change.clone();
                 let errors = slot_errors.after(&change);
                 let limp_fall = params.safety.limp_fall;
+                let control_period = params.period();
                 let spawned = std::thread::Builder::new()
                     .name("policy-load".to_owned())
                     .spawn(move || {
                         // A receiver that has gone away is a loop that has stopped; nothing
                         // to do with the result then.
-                        let _ = tx.send(load_change(&load, candidate, errors, limp_fall));
+                        let _ = tx.send(load_change(
+                            &load,
+                            candidate,
+                            errors,
+                            limp_fall,
+                            control_period,
+                        ));
                     });
                 match spawned {
                     Err(e) => tracing::error!(
@@ -3956,7 +4022,7 @@ async fn control_loop<T: RobotIo>(
                         // break a move that was working.
                         && controller
                             .as_ref()
-                            .is_some_and(|c| !c.busy() && !c.is_sitting());
+                            .is_some_and(Controller::watch_gait_reflexes);
                     match fresh.as_ref() {
                         Some(fresh) if eligible && safety.imu_ready() => {
                             if falling.observe(&fresh.imu, period) {
@@ -4198,7 +4264,7 @@ async fn control_loop<T: RobotIo>(
                     && !powered_off
                     && controller
                         .as_ref()
-                        .is_some_and(|c| !c.busy() && !c.is_sitting());
+                        .is_some_and(Controller::watch_gait_reflexes);
                 let p_held = watch.p_held().map(|p| format!("{p:.2}"));
                 match watch.tick(watching, fresh.as_ref(), period) {
                     Some(pickup::Edge::Pause) => {
@@ -4427,7 +4493,9 @@ async fn control_loop<T: RobotIo>(
                     slot_errors = errors;
                     state.policy_error.store(None);
                     state.policy_change_error.store(None);
-                    state.policies.store(Arc::new(PolicyNames::of(&cfg)));
+                    state
+                        .policies
+                        .store(Arc::new(PolicyNames::of(&cfg, controller.as_ref())));
                     state.policy_slots.store(Arc::new(slot_report(
                         &policy_params,
                         &cfg,
@@ -4573,7 +4641,11 @@ async fn control_loop<T: RobotIo>(
             }
         }
 
+        let walk_clip = controller
+            .as_ref()
+            .is_some_and(Controller::running_walk_clip);
         let driving = snapshot.enabled
+            && (!walk_clip || (fresh.is_some() && !safety.fallen()))
             && bringup == Bringup::Ready
             && controller.is_some()
             // The limp-fall sequence owns the robot for its duration: the whole point is
@@ -4588,6 +4660,11 @@ async fn control_loop<T: RobotIo>(
             && sensors.is_some()
             && imu_warm
             && !powered_off;
+
+        if walk_clip && !driving {
+            tracing::warn!("BeyondMimic walk interrupted; ending playback");
+            controller.as_mut().expect("running a clip").stop_moves();
+        }
 
         if driving && !was_driving {
             // Starting fresh: a stale previous action in the observation, or a filter
@@ -4740,6 +4817,9 @@ async fn control_loop<T: RobotIo>(
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "inference failed; holding");
+                        if walk_clip && sensors.positions.iter().all(|p| p.is_finite()) {
+                            hold = sensors.positions;
+                        }
                         (hold, policy_cfg.gain, false, "held".into())
                     }
                 }
@@ -4958,7 +5038,14 @@ async fn control_loop<T: RobotIo>(
         last_targets = targets;
         match safety.apply(targets, hold, gain) {
             Ok(applied) => limits.extend(applied.limits),
-            Err(e) => tracing::warn!(error = %e, "bus write failed"),
+            Err(e) => {
+                if let Some(c) = controller.as_mut().filter(|c| c.running_walk_clip()) {
+                    c.stop_moves();
+                    tracing::warn!(error = %e, "bus write failed; ending BeyondMimic walk");
+                } else {
+                    tracing::warn!(error = %e, "bus write failed");
+                }
+            }
         }
 
         state.laser_on.store(laser.active(), Ordering::Relaxed);
@@ -5802,7 +5889,7 @@ fn apply_intent(state: &RobotState, intents: &Intents, call: &proto::Call) -> bo
         // One that carries a twist it cannot have is dropped whole rather than run on the stored
         // constant: a move aimed somewhere, run aimed somewhere else, is worse than no move.
         proto::Call::RobotDo(p) => {
-            match command_refusal(state, p) {
+            match skill_request_refusal(state, p) {
                 Some(reason) => tracing::warn!(skill = %p.skill, reason, "skill refused"),
                 None => {
                     queue_skill(state, intents, &p.skill, p.command);
@@ -5998,10 +6085,9 @@ fn set_skill_request(
         Some(path) => Some(std::path::PathBuf::from(path)),
         None => existing.as_ref().and_then(|s| s.path.clone()),
     };
-    // **Through the same gate `robot.loadPolicy` puts a slot's file through.** Without it, a skill
-    // pointed at something that is not a policy is accepted and written, the reload it triggers
-    // drops it, and the caller is told the skill was added and finds out from `robot.health` or by
-    // pressing the button.
+    // Check the file as a skill before writing it. Otherwise the caller hears that the skill
+    // was added and only learns that the reload dropped it by asking for it.
+    let mut clip_duration = None;
     if let Some(path) = &path
         && !params::is_none_sentinel(path)
     {
@@ -6012,10 +6098,10 @@ fn set_skill_request(
         // anything, and refusing a config edit on those grounds would send somebody to replace a
         // policy that is fine — the same distinction `drop_unloadable_overrides` draws at
         // startup, and what `PolicyError::path` exists for.
-        if let Err(e) = duck_control::policy::validate(path)
-            && e.path().is_some()
-        {
-            return proto::IntentResult::refused(e.to_string());
+        match duck_control::policy::validate_skill(path) {
+            Ok(duration) => clip_duration = duration,
+            Err(e) if e.path().is_some() => return proto::IntentResult::refused(e.to_string()),
+            Err(_) => {}
         }
     }
 
@@ -6065,6 +6151,11 @@ fn set_skill_request(
         },
     };
 
+    if let Some(duration) = clip_duration
+        && let Err(e) = check_walk_clip(&skill, duration)
+    {
+        return proto::IntentResult::refused(e);
+    }
     if let Err(e) = params::edit::set_skill(&state.config_path, &skill) {
         return proto::IntentResult::refused(e);
     }
@@ -6471,8 +6562,7 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
     control::pose_blocks(seat_of(state), entry)
 }
 
-/// Why `robot.do`'s `command` cannot be honoured for this request, or `None` when it can — which
-/// includes every request that carries none.
+/// Check the requested skill's control rate and any twist specified for this run.
 ///
 /// **Only a configured skill takes a twist.** Its network reads a constant in those three slots,
 /// and the request is naming the constant for one run. `ground_pick` writes its scripted phase
@@ -6480,10 +6570,13 @@ fn pose_refusal(state: &RobotState, skill: &str) -> Option<&'static str> {
 /// silently dropped or silently break the move; an emotion has no network at all. Each is refused
 /// by name instead. A name this robot does not know is left to the caller's own "no skill named"
 /// answer, which is the more useful one.
-fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<String> {
-    let command = params.command?;
+fn skill_request_refusal(state: &RobotState, params: &proto::DoParams) -> Option<String> {
     let skill = params.skill.as_str();
     let policies = state.policies.load();
+    if let Some(reason) = policies.rate_refusals.get(skill) {
+        return Some((*reason).to_owned());
+    }
+    let command = params.command?;
     match skill {
         "ground_pick" if policies.ground_pick.is_some() => Some(
             "ground_pick takes no command: its twist slots carry the pick's own phase".to_owned(),
@@ -6513,7 +6606,7 @@ fn command_refusal(state: &RobotState, params: &proto::DoParams) -> Option<Strin
 }
 
 /// Queue `skill` for the loop. `command` is the twist a configured skill holds on for this one
-/// run, in place of its stored constant; [`command_refusal`] has already said it may have one.
+/// run, in place of its stored constant; [`skill_request_refusal`] has already said it may have one.
 fn queue_skill(
     state: &RobotState,
     intents: &Intents,
@@ -6613,7 +6706,7 @@ fn dispatch(
                 )
             } else if let Some(reason) = pose_refusal(state, &p.skill) {
                 proto::IntentResult::refused(reason)
-            } else if let Some(reason) = command_refusal(state, p) {
+            } else if let Some(reason) = skill_request_refusal(state, p) {
                 proto::IntentResult::refused(reason)
             } else if queue_skill(state, intents, &p.skill, p.command) {
                 proto::IntentResult::accepted()
@@ -7327,6 +7420,8 @@ mod mapping {
 
 #[cfg(test)]
 mod tests {
+    mod beyond_mimic;
+
     use super::*;
 
     /// Full forward to full back on the roller's 1 m/s² limit: never faster than the slope, and
@@ -8127,12 +8222,12 @@ mod tests {
     fn the_published_policy_names_are_one_modes_answer() {
         let mut walking = Params::default();
         walking.policy.stand = Some(PathBuf::from("/srv/alpha_stand.onnx"));
-        let walk = PolicyNames::of(&walking.policy.resolved());
+        let walk = PolicyNames::of(&walking.policy.resolved(), None);
         assert!(walk.stand.is_some(), "walking can carry a standing network");
 
         let mut rolling = Params::default();
         rolling.policy.mode = Mode::Roller;
-        let roller = PolicyNames::of(&rolling.policy.resolved());
+        let roller = PolicyNames::of(&rolling.policy.resolved(), None);
         assert_eq!(
             roller.stand.as_deref(),
             Some("roller_stand_up.onnx"),
@@ -8140,7 +8235,9 @@ mod tests {
         );
         rolling.policy.roller_getup = false;
         assert!(
-            PolicyNames::of(&rolling.policy.resolved()).stand.is_none(),
+            PolicyNames::of(&rolling.policy.resolved(), None)
+                .stand
+                .is_none(),
             "and empty without one"
         );
         assert_ne!(
@@ -8156,7 +8253,7 @@ mod tests {
         // configured" rather than as a load failure.
         let mut off = Params::default();
         off.policy.enabled = false;
-        let none = PolicyNames::of(&off.policy.resolved());
+        let none = PolicyNames::of(&off.policy.resolved(), None);
         assert!(none.walk.is_none() && none.skills.is_empty());
     }
 
@@ -10877,7 +10974,7 @@ mod tests {
         policy.set_slot(Slot::Roulade, Some(PathBuf::from("/srv/roll.onnx")));
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |_| {
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |_, _| {
             Err(PolicyError::RuntimeMissing {
                 searched: "libonnxruntime.so".into(),
                 detail: "cannot open shared object file".into(),
@@ -10901,7 +10998,7 @@ mod tests {
         policy.set_slot(Slot::Walk, Some(PathBuf::from("/srv/mine.onnx")));
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| {
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path, _| {
             Err(shape_error(&path.display().to_string()))
         });
 
@@ -10925,7 +11022,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| {
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path, _| {
             asked.borrow_mut().push(path.display().to_string());
             Ok(())
         });
@@ -10956,8 +11053,8 @@ mod tests {
     /// Refuses exactly the files listed, as a board without them would.
     fn all_but<'a>(
         gone: &'a [&'a str],
-    ) -> impl Fn(&std::path::Path) -> Result<(), PolicyError> + 'a {
-        move |path| match gone.iter().any(|g| std::path::Path::new(g) == path) {
+    ) -> impl Fn(&std::path::Path, bool) -> Result<(), PolicyError> + 'a {
+        move |path, _| match gone.iter().any(|g| std::path::Path::new(g) == path) {
             true => Err(missing(path)),
             false => Ok(()),
         }
@@ -10965,7 +11062,7 @@ mod tests {
 
     /// The names a resolved config answers to, which is what the controller is built from.
     fn skill_names(policy: &params::PolicyParams) -> Vec<String> {
-        PolicyNames::of(&policy.resolved()).skills
+        PolicyNames::of(&policy.resolved(), None).skills
     }
 
     /// **A configured skill whose file is gone costs that skill and nothing else.** It used to fail
@@ -11016,7 +11113,7 @@ mod tests {
         let before = policy.skills.clone();
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path, _| Err(missing(path)));
 
         assert_eq!(policy.skills, before);
         assert!(errors.skills.is_empty());
@@ -11031,7 +11128,7 @@ mod tests {
         };
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |_| {
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |_, _| {
             Err(PolicyError::RuntimeMissing {
                 searched: "libonnxruntime.so".into(),
                 detail: "cannot open shared object file".into(),
@@ -11052,7 +11149,7 @@ mod tests {
         };
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path, _| Err(missing(path)));
 
         assert_eq!(policy.resolved().skills, shipped.skills);
         let (name, reason) = &errors.skills[0];
@@ -11080,7 +11177,7 @@ mod tests {
         assert!(errors.skills.is_empty());
 
         let (mut both, mut errors) = (policy(), OverrideErrors::default());
-        drop_unloadable_overrides_with(&mut both, &mut errors, |path| Err(missing(path)));
+        drop_unloadable_overrides_with(&mut both, &mut errors, |path, _| Err(missing(path)));
         assert!(both.skills.is_empty() && both.slot(Slot::Roulade).is_none());
         assert!(errors.get(Slot::Roulade).is_some());
         assert_eq!(errors.skills.len(), 1);
@@ -11123,9 +11220,9 @@ mod tests {
         // What the loop publishes at startup on a board without the file.
         let mut policy = params::Params::load(&s.config_path, false).unwrap().policy;
         let mut errors = OverrideErrors::default();
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |path| Err(missing(path)));
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |path, _| Err(missing(path)));
         s.policies
-            .store(Arc::new(PolicyNames::of(&policy.resolved())));
+            .store(Arc::new(PolicyNames::of(&policy.resolved(), None)));
         s.skill_errors.store(Arc::new(errors.skills));
 
         let health = s.health();
@@ -11426,7 +11523,7 @@ mod tests {
         policy.set_slot(Slot::Walk, Some(PathBuf::from("none")));
         let mut errors = OverrideErrors::default();
 
-        drop_unloadable_overrides_with(&mut policy, &mut errors, |_| Ok(()));
+        drop_unloadable_overrides_with(&mut policy, &mut errors, |_, _| Ok(()));
 
         assert!(policy.slot(Slot::Walk).is_none(), "the line is dropped");
         assert!(
@@ -11686,7 +11783,7 @@ mod tests {
         ];
         let resolved = params.policy.resolved();
 
-        let published = PolicyNames::of(&resolved).skills;
+        let published = PolicyNames::of(&resolved, None).skills;
         let paths: Vec<_> = resolved
             .skills
             .iter()
@@ -12671,10 +12768,12 @@ mod tests {
         assert!(Bringup::Ready.homing_target(since).is_none());
     }
 
-    /// A bus a test can take down and bring back, for a request that has to arrive on a blind tick.
+    /// A bus with independently injectable read and write failures.
+    #[derive(Default)]
     struct Flaky {
         inner: FakeIo,
         down: Arc<AtomicBool>,
+        fail_next_write: Arc<AtomicBool>,
     }
     impl RobotIo for Flaky {
         fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
@@ -12684,6 +12783,9 @@ mod tests {
             self.inner.read()
         }
         fn write(&mut self, t: &duck_control::JointTargets) -> duck_control::io::Result<()> {
+            if self.fail_next_write.swap(false, Ordering::Relaxed) {
+                return Err(duck_control::io::IoError::Simulated);
+            }
             self.inner.write(t)
         }
         fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
@@ -12836,6 +12938,7 @@ mod tests {
         let io = Flaky {
             inner,
             down: Arc::clone(&down),
+            ..Default::default()
         };
         let s = Arc::new(state());
         let intents = Arc::new(Intents::new());
@@ -12910,6 +13013,7 @@ mod tests {
         let io = Flaky {
             inner: FakeIo::at(DEFAULT_POSITION),
             down: Arc::clone(&down),
+            ..Default::default()
         };
         let s = Arc::new(state());
         let intents = Arc::new(Intents::new());

@@ -3,17 +3,22 @@
 //! Walking and standing are chosen by the magnitude of the velocity command, exactly as
 //! `microduck_runtime` does; the skill networks — sit↔stand, ground pick, the two kicks —
 //! are selected explicitly by the scheduler in `robotd`, which owns the priority rules.
-//! Every network is one of two observation layouts ([`Family`]: 61-D without the mouth, 65-D
+//! Each stock network uses one of two observation layouts ([`Family`]: 61-D without the mouth, 65-D
 //! with it), read off its own shape at load and kept per network, so a skill is a session choice
 //! plus a command-block encoding and the two families can be loaded side by side. LSTM exports
 //! additionally pass hidden/cell state, owned by each network; sensor observations and joint
 //! actions are unchanged.
+//! The BeyondMimic walk skill reads live sensors and returns absolute joint targets.
 //!
 //! **Everything is validated at load, not at inference.** A bundle with the wrong
 //! observation width, the wrong action count, or a missing ONNX Runtime must fail while the
 //! robot is standing still and the caller can be told why — not sixty ticks later, mid
 //! stride. `robotd` turns a load failure into "hold the pose and report unhealthy", so the
 //! updater rolls the release back instead of leaving a robot that cannot walk.
+
+mod beyond_mimic;
+use beyond_mimic::WalkClip;
+pub use beyond_mimic::{ClipStep, WALK_CLIP_HZ};
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -270,35 +275,47 @@ impl Policy {
             // on tick one would look exactly like a control loop that missed its deadline.
             // It also proves ONNX Runtime is actually present and usable, which with
             // `load-dynamic` is not known until something is run.
-            fn open_warm(path: &Path) -> Result<Network, PolicyError> {
-                let mut network = open(path)?;
-                network.run(&Observation::zeroed(network.family))?;
+            fn open_warm(path: &Path, skill: bool) -> Result<Network, PolicyError> {
+                let mut network = open(path, skill)?;
+                match &mut network.kind {
+                    NetworkKind::Stock(stock) => {
+                        stock.run(
+                            &mut network.session,
+                            path,
+                            &Observation::zeroed(stock.family),
+                        )?;
+                        tracing::info!(
+                            path = %path.display(),
+                            family = %stock.family,
+                            layout = stock.family.layout(),
+                            mouth = stock.mouth.as_str(),
+                            recurrent = stock.state.is_some(),
+                            "policy network loaded"
+                        );
+                    }
+                    NetworkKind::WalkClip(clip) => {
+                        clip.warm(&mut network.session)?;
+                        tracing::info!(path = %path.display(), layout = "beyondmimic-walk", "policy network loaded");
+                    }
+                }
                 network.reset();
-                // Which family each network runs as is what the first hardware run of a new
-                // family asks of the journal.
-                tracing::info!(
-                    path = %path.display(),
-                    family = %network.family,
-                    layout = network.family.layout(),
-                    mouth = network.mouth.as_str(),
-                    recurrent = network.state.is_some(),
-                    "policy network loaded"
-                );
                 Ok(network)
             }
             fn open_opt(path: &Option<PathBuf>) -> Result<Option<Network>, PolicyError> {
-                path.as_deref().map(open_warm).transpose()
+                path.as_deref()
+                    .map(|path| open_warm(path, false))
+                    .transpose()
             }
 
             Ok(Self {
-                walk: open_warm(&paths.walk)?,
+                walk: open_warm(&paths.walk, false)?,
                 stand: open_opt(&paths.stand)?,
                 sitstand: open_opt(&paths.sitstand)?,
                 ground_pick: open_opt(&paths.ground_pick)?,
                 skills: paths
                     .skills
                     .iter()
-                    .map(|path| open_warm(path))
+                    .map(|path| open_warm(path, true))
                     .collect::<Result<Vec<_>, _>>()?,
                 standing_threshold,
                 active: None,
@@ -340,6 +357,33 @@ impl Policy {
         self.skills.len()
     }
 
+    /// Whether this network consumes live tracking inputs and commands absolute joint targets.
+    pub fn is_walk_clip(&self, net: Net) -> bool {
+        matches!(self.network(net).kind, NetworkKind::WalkClip(_))
+    }
+
+    /// The playback duration in the tracking model's metadata.
+    pub fn walk_clip_duration(&self, index: usize) -> Option<f64> {
+        self.skills.get(index)?.walk_clip_duration()
+    }
+
+    pub fn step_walk_clip(
+        &mut self,
+        index: usize,
+        sensors: &crate::Sensors,
+    ) -> Option<Result<ClipStep, PolicyError>> {
+        let network = self.skills.get_mut(index)?;
+        let NetworkKind::WalkClip(clip) = &mut network.kind else {
+            return None;
+        };
+        if self.active != Some(Net::Skill(index)) {
+            clip.reset();
+        }
+        let result = clip.step(&mut network.session, sensors);
+        self.active = result.is_ok().then_some(Net::Skill(index));
+        Some(result)
+    }
+
     /// The network that actually answers for `net`: a missing optional one falls back to
     /// walking. One rule for [`Self::infer`] and [`Self::family`], so the observation is always
     /// built for the network that will read it.
@@ -363,15 +407,21 @@ impl Policy {
         }
     }
 
-    /// Which observation layout `net` reads — what the caller builds before [`Self::infer`].
-    /// Per network, since a robot can run a legacy gait and a mouth-family skill side by side.
+    /// The network's joint layout. Stock policies use it for observations as well.
+    /// A walk clip drives the 14 legacy joints and consumes sensors via [`Self::step_walk_clip`].
     pub fn family(&self, net: Net) -> Family {
-        self.network(net).family
+        match &self.network(net).kind {
+            NetworkKind::Stock(stock) => stock.family,
+            NetworkKind::WalkClip(_) => Family::Legacy,
+        }
     }
 
     /// Who writes the mouth servo while `net` drives, as its export declared it.
     pub fn mouth_owner(&self, net: Net) -> MouthOwner {
-        self.network(net).mouth
+        match &self.network(net).kind {
+            NetworkKind::Stock(stock) => stock.mouth,
+            NetworkKind::WalkClip(_) => MouthOwner::Robot,
+        }
     }
 
     /// One inference on the named network. A missing optional network falls back to
@@ -396,7 +446,15 @@ impl Policy {
         if changed {
             network.reset();
         }
-        let result = network.run(observation);
+        let result = match &mut network.kind {
+            NetworkKind::Stock(stock) => {
+                stock.run(&mut network.session, &network.path, observation)
+            }
+            NetworkKind::WalkClip(_) => Err(PolicyError::Inference(format!(
+                "{}: walk clip requires live sensors",
+                network.path.display()
+            ))),
+        };
         // Never carry a failed inference's state into another control tick.
         if result.is_err() {
             network.reset();
@@ -432,17 +490,23 @@ impl Policy {
         if let (Some(target), Some(source)) = (target, source)
             && target.digest == source.digest
         {
-            if let (Some(dst), Some(src)) = (&mut target.state, &source.state) {
-                dst.h
-                    .try_extract_tensor_mut::<f32>()
-                    .unwrap()
-                    .1
-                    .copy_from_slice(src.h.try_extract_tensor::<f32>().unwrap().1);
-                dst.c
-                    .try_extract_tensor_mut::<f32>()
-                    .unwrap()
-                    .1
-                    .copy_from_slice(src.c.try_extract_tensor::<f32>().unwrap().1);
+            match (&mut target.kind, &source.kind) {
+                (NetworkKind::WalkClip(dst), NetworkKind::WalkClip(src)) => dst.carry_over(src),
+                (NetworkKind::Stock(dst), NetworkKind::Stock(src)) => {
+                    if let (Some(dst), Some(src)) = (&mut dst.state, &src.state) {
+                        dst.h
+                            .try_extract_tensor_mut::<f32>()
+                            .unwrap()
+                            .1
+                            .copy_from_slice(src.h.try_extract_tensor::<f32>().unwrap().1);
+                        dst.c
+                            .try_extract_tensor_mut::<f32>()
+                            .unwrap()
+                            .1
+                            .copy_from_slice(src.c.try_extract_tensor::<f32>().unwrap().1);
+                    }
+                }
+                _ => return,
             }
             self.active = Some(net);
         }
@@ -488,38 +552,71 @@ impl Policy {
 /// networks, and the loop only ever calls it in its preamble, before the first tick is due.
 pub fn validate(path: &Path) -> Result<(), PolicyError> {
     ensure_runtime()?;
-    catching_ort_panics(|| open(path).map(drop))
+    catching_ort_panics(|| open(path, false).map(drop))
 }
 
-/// The mjlab/rsl_rl LSTM export passes state explicitly. Buffers belong to one
-/// session, are allocated at load, and are never shared between policy slots.
+/// Validate a named skill, returning the playback duration for the supported walk clip.
+pub fn validate_skill(path: &Path) -> Result<Option<f64>, PolicyError> {
+    ensure_runtime()?;
+    catching_ort_panics(|| Ok(open(path, true)?.walk_clip_duration()))
+}
+
 struct Network {
     session: Session,
+    kind: NetworkKind,
+    path: PathBuf,
+    digest: [u8; 32],
+}
+
+enum NetworkKind {
+    Stock(StockPolicy),
+    WalkClip(Box<WalkClip>),
+}
+
+struct StockPolicy {
     /// Read off the graph's own input and output widths at load.
     family: Family,
     /// Declared in the ONNX metadata, the robot's when it is not — see [`MouthOwner`].
     mouth: MouthOwner,
     state: Option<LstmState>,
     action_name: String,
-    path: PathBuf,
-    digest: [u8; 32],
 }
 
+/// LSTM buffers belong to one session and are allocated at load.
 struct LstmState {
     h: Tensor<f32>,
     c: Tensor<f32>,
 }
 
 impl Network {
-    fn reset(&mut self) {
-        if let Some(state) = &mut self.state {
-            state.h.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
-            state.c.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
+    fn walk_clip_duration(&self) -> Option<f64> {
+        match &self.kind {
+            NetworkKind::Stock(_) => None,
+            NetworkKind::WalkClip(clip) => Some(clip.duration()),
         }
     }
 
-    fn run(&mut self, observation: &Observation) -> Result<Action, PolicyError> {
-        let fail = |e: String| PolicyError::Inference(format!("{}: {e}", self.path.display()));
+    fn reset(&mut self) {
+        match &mut self.kind {
+            NetworkKind::Stock(stock) => {
+                if let Some(state) = &mut stock.state {
+                    state.h.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
+                    state.c.try_extract_tensor_mut::<f32>().unwrap().1.fill(0.0);
+                }
+            }
+            NetworkKind::WalkClip(clip) => clip.reset(),
+        }
+    }
+}
+
+impl StockPolicy {
+    fn run(
+        &mut self,
+        session: &mut Session,
+        path: &Path,
+        observation: &Observation,
+    ) -> Result<Action, PolicyError> {
+        let fail = |e: String| PolicyError::Inference(format!("{}: {e}", path.display()));
         if observation.family() != self.family {
             return Err(fail(format!(
                 "observation built for {}, network is {}",
@@ -536,10 +633,10 @@ impl Network {
         ))
         .map_err(|e| fail(format!("building input: {e}")))?;
         let outputs = match &self.state {
-            Some(state) => self.session.run(ort::inputs![
+            Some(state) => session.run(ort::inputs![
                 "obs" => &input, "h_in" => &state.h, "c_in" => &state.c
             ]),
-            None => self.session.run(ort::inputs!["obs" => &input]),
+            None => session.run(ort::inputs!["obs" => &input]),
         }
         .map_err(|e| fail(e.to_string()))?;
         let (_, actions) = outputs[self.action_name.as_str()]
@@ -675,21 +772,43 @@ fn family_of(path: &Path, obs_len: usize, action_len: usize) -> Result<Family, P
     })
 }
 
-fn open(path: &Path) -> Result<Network, PolicyError> {
+fn open(path: &Path, skill: bool) -> Result<Network, PolicyError> {
     let bytes = std::fs::read(path).map_err(|source| PolicyError::Read {
         path: path.to_owned(),
         source,
     })?;
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let walk_clip = skill && digest == beyond_mimic::MODEL_SHA256;
     let session = Session::builder()
         .and_then(|b| b.with_optimization_level(GraphOptimizationLevel::Level3))
         .and_then(|b| b.with_intra_threads(INTRA_THREADS))
-        .and_then(|b| b.commit_from_file(path))
+        .and_then(|b| {
+            if walk_clip {
+                // The fingerprint and the session must describe the same export, even on reload.
+                b.commit_from_memory(&bytes)
+            } else {
+                b.commit_from_file(path)
+            }
+        })
         .map_err(|source| PolicyError::Load {
             path: path.to_owned(),
             source,
         })?;
 
+    let kind = if walk_clip {
+        NetworkKind::WalkClip(Box::new(WalkClip::load(&session, path)?))
+    } else {
+        NetworkKind::Stock(load_stock(&session, path)?)
+    };
+    Ok(Network {
+        session,
+        kind,
+        path: path.into(),
+        digest,
+    })
+}
+
+fn load_stock(session: &Session, path: &Path) -> Result<StockPolicy, PolicyError> {
     let inputs = session.inputs();
     let outputs = session.outputs();
     let obs_widths = Family::ALL.map(Family::obs_len);
@@ -815,14 +934,11 @@ fn open(path: &Path) -> Result<Network, PolicyError> {
     } else {
         None
     };
-    Ok(Network {
-        session,
+    Ok(StockPolicy {
         family,
         mouth,
         state,
         action_name,
-        path: path.to_owned(),
-        digest,
     })
 }
 

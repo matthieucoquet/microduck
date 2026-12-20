@@ -448,7 +448,9 @@ fallen back to.
 
 ### 2.2 One observation builder, two families
 
-Every policy on robots before 2026-12 is `obs[1,61] → actions[1,14]` — verified across walking,
+The [BeyondMimic walk](policy-channel-design.md#105-beyondmimic-walk) reads live sensors and produces absolute joint targets.
+
+Stock policies from before 2026-12 use `obs[1,61] → actions[1,14]` — verified across walking,
 standing, ground pick, ball kick and sit. That is the **legacy** family:
 
 ```
@@ -698,7 +700,7 @@ does not answer it.
 
 **The fall verdict is a report, not a rule.** It is computed every tick — projected gravity in
 the trunk frame, debounced 0.2 s so a firm footfall is not a fall — and published, and it
-**gates nothing**: a fallen robot is enabled, init'd, driven and sent skills exactly like an
+**gates nothing in the safety layer**: a fallen robot is enabled, init'd, driven and sent skills exactly like an
 upright one. That is deliberate. Being on the floor is precisely when someone needs those
 calls to work, and a robot that yields the moment gravity misreads a lean is a robot that
 keeps sitting down while someone handles it. It is also what lets the answer to a fall live
@@ -790,7 +792,7 @@ policy expects to wake up in. That is also why resuming is the fast side of the 
 down while paused is holding a fixed pose on the floor, and the sooner the policy has it back the
 less often it tips (in simulation, 3 % of set-downs at a 0.18 s median resume, 12 % at 0.30 s).
 
-It watches only the walking and standing networks in walk mode. A skill, a sit, the limp-fall, a
+It watches the walking and standing networks and the BeyondMimic walk in walk mode. A stock one-shot, a sit, the limp-fall, a
 disable or the shutdown sit owns the robot outright; any of them ends a pause and empties the
 window, and the next verdict waits for a full second of fresh history — the model was only shown
 complete windows, and one padded at startup paused a simulated robot a tenth of a second after

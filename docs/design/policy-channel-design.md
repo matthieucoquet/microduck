@@ -598,9 +598,9 @@ toggle already had: latched, then a timed rise before handing back, because drop
 does not instantly make a robot stand. Both default to nothing, so the common case declares
 neither.
 
-Head and body are zeroed for every skill, whatever the phase — every one-shot published so far
-declares them unused, and a policy trained with `zero_command_padding` expects exactly that. Only
-the twist differs, and for most skills it is zero too.
+Skills using the stock command block receive zero head and body commands in both phases,
+as expected by policies trained with `zero_command_padding`. Only the twist differs, and
+for most skills it is zero too.
 
 **A skill's twist is unsmoothed by construction.** The EMA is applied to the *client's* command on
 its way in, and a skill never reads that — the loop builds a fresh command block. Which is why a
@@ -619,11 +619,8 @@ fed an all-zero command it never trained on. The guard is on the encoding as wel
 *does* get to say about these arms is their timing (§9.3) — the pick's cycle and cutoff, the
 rise and the seat's settle — since those are properties of the trained network, not of the build.
 
-**A running skill has the fall reflex off** for its whole duration: the limp-fall predictor is
-only consulted while the controller is not `busy()`, and any active skill makes it busy. That was
-uncontroversial when every one-shot was under a second. A skill that can be configured to hold
-for ten is a robot with no fall reflex for ten seconds, and that wants deciding rather than
-inheriting.
+The stock one-shots suppress the fall reflex for their whole duration. The tracking walk keeps
+the gait reflexes active during preparation and playback.
 
 ### 10.3 The button
 
@@ -702,6 +699,43 @@ undo is the same call with no path, which is reachable from the same phone.
 client cannot offer a bow without knowing the robot has one, and which skills exist is config now
 — nothing to compile in. The names were already in `robot.subscribe`'s acknowledgement, but that
 is a 50 Hz stream answering a question asked once, and BLE deliberately does not route it.
+
+### 10.5 BeyondMimic walk
+
+Model API 4 adds a named-skill adapter for the [walk export from run
+`09823fefe9206e3b`](../../duck-control/models/beyondmimic-walk-09823fefe9206e3b).
+The loader recognizes this checkpoint by its SHA-256 because its 50 Hz cadence, encoder
+reference and servo gain are specific to training. Its ONNX metadata supplies the clip
+duration, starting pose and first action. The JSON beside the model is a readable copy.
+
+Install a daemon built from this checkout on a dev duck using the [dev-push instructions](../robot/dev-push.md).
+Stable-channel ducks need a release containing the adapter.
+From the checkout root, copy the model and register it on the same duck. These commands
+use the standard `microduck` login.
+
+```bash
+duckctl scp duck-control/models/beyondmimic-walk-09823fefe9206e3b/policy.onnx :/home/microduck/beyondmimic-walk.onnx
+duckctl policy skill beyondmimic-walk --path /home/microduck/beyondmimic-walk.onnx --duration 17.1416664
+```
+
+With the duck standing on its legs, press Start on the pad and wait for homing to finish.
+
+```bash
+duckctl do beyondmimic-walk
+```
+
+The skill requires a standing start at `control.hz = 50` and accepts no twist command.
+A start request at another rate reports the required setting before playback begins.
+The controller ramps to the starting pose in 0.5 s and waits for five consecutive samples
+within 0.08 rad at every controlled joint. Playback starts at clip time zero with the measured
+trunk orientation. Each tick supplies the current orientation, gyro, gravity, encoders and
+previous graph output. The 14 outputs drive absolute servo angles at P gain 200 through the
+normal safety path. After the final sample the gait resumes. Disabling the policy, a missed
+sensor read, a failed motor write or a fall ends the skill during preparation or playback.
+A new request prepares from the current pose.
+
+Registration survives a restart. Before switching back to a daemon without the adapter,
+remove the entry with `duckctl policy unskill beyondmimic-walk`.
 
 ## 11. What the official set currently is
 

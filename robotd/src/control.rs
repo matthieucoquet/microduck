@@ -39,8 +39,9 @@
 
 use duck_control::model::{DEFAULT_POSITION, MOUTH_INDEX, NUM_JOINTS};
 use duck_control::obs::{Action, Command, Observation};
-use duck_control::policy::{Net, Policy, PolicyError};
+use duck_control::policy::{Net, Policy, PolicyError, WALK_CLIP_HZ};
 use robotd_params::EntryPose;
+use std::time::Duration;
 
 /// Where the robot is in the sit↔stand cycle, from outside the controller.
 ///
@@ -140,6 +141,7 @@ const CHAIN_WINDOW: f64 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
+    pub control_period: Duration,
     /// Scales raw policy output before it becomes a joint offset. The prototype's current
     /// alpha default.
     pub action_scale: f64,
@@ -160,6 +162,7 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
+            control_period: Duration::from_millis(20),
             action_scale: 0.9,
             standing_action_scale: 1.0,
             standing_gain_ratio: 0.8,
@@ -384,15 +387,7 @@ pub struct Controller {
     previous: Option<[f64; NUM_JOINTS]>,
     /// Ground-pick phase, 0..`skills.ground_pick_end_phase`. `None` when inactive.
     ground_pick: Option<f64>,
-    /// **A running skill switches the fall reflex off**, because `busy()` is what gates the
-    /// limp-fall predictor and any active skill makes it true. That was uncontroversial when
-    /// every one-shot was under a second; a skill configured to hold for ten is a robot with no
-    /// fall reflex for ten seconds, which wants deciding rather than inheriting.
-    ///
-    /// The one-shot skill driving right now: which one, and how long it has left.
-    ///
-    /// One field where there were three, because a kick and a roulade were the same thing
-    /// with different numbers.
+    /// The current one-shot. The tracking walk keeps the gait reflexes armed throughout.
     active: Option<ActiveSkill>,
     sit: Sit,
     /// Seconds left of the glide down into the seat after a sit was asked for. The seat is
@@ -536,6 +531,7 @@ impl Controller {
     /// standing robot's state, as after a boot.
     pub fn forget(&mut self) {
         self.reset();
+        self.last_net = None;
         self.ground_pick = None;
         self.active = None;
         self.sit = Sit::Up;
@@ -597,6 +593,16 @@ impl Controller {
             || matches!(self.sit, Sit::Rising { .. })
     }
 
+    pub fn running_walk_clip(&self) -> bool {
+        self.active
+            .is_some_and(|a| self.policy.is_walk_clip(Net::Skill(a.index)))
+    }
+
+    /// The tracking walk can fall or be picked up just like the ordinary gait.
+    pub fn watch_gait_reflexes(&self) -> bool {
+        self.running_walk_clip() || (!self.busy() && !self.is_sitting())
+    }
+
     /// Start a one-shot ground pick. Refused while any other move runs or the robot is
     /// sitting — see [`Self::move_blocked`]. The prototype let a pick preempt a kick's tail;
     /// that was a pick starting from a robot on one leg.
@@ -619,6 +625,13 @@ impl Controller {
             .take(self.policy.skill_count())
             .map(|skill| skill.name.clone())
             .collect()
+    }
+
+    /// Also published to the command socket so callers get the same refusal as the loop.
+    pub fn skill_rate_refusal(&self, index: usize) -> Option<&'static str> {
+        (self.tuning.control_period != Duration::from_secs(1) / WALK_CLIP_HZ
+            && self.policy.is_walk_clip(Net::Skill(index)))
+        .then_some("BeyondMimic walk requires control.hz = 50")
     }
 
     /// Start a one-shot skill, or — for a chaining one already running — keep the chain alive.
@@ -660,6 +673,9 @@ impl Controller {
         };
         let (duration, chains, entry) = (def.duration, def.chain, def.entry_pose);
 
+        if let Some(reason) = self.skill_rate_refusal(index) {
+            return Err(reason);
+        }
         if command.is_some_and(|command| def.command_refusal(command).is_some()) {
             return Err(AIM_REFUSED);
         }
@@ -675,6 +691,10 @@ impl Controller {
         }
         if let Some(reason) = self.move_blocked(entry) {
             return Err(reason);
+        }
+        if self.policy.is_walk_clip(Net::Skill(index)) {
+            // A stop and replay can arrive without an intervening gait tick.
+            self.policy.reset();
         }
         self.active = Some(ActiveSkill {
             index,
@@ -728,6 +748,10 @@ impl Controller {
     /// seconds, then cut torque and power off); this just puts the sitstand network in
     /// charge with the posture flag at 1.
     pub fn begin_shutdown_sit(&mut self) {
+        // Rest and low-battery shutdown need the seat immediately, even mid-clip.
+        if self.running_walk_clip() {
+            self.active = None;
+        }
         self.sit = Sit::Sitting;
     }
 
@@ -900,22 +924,34 @@ impl Controller {
 
         let (net, effective, label) = self.route(command, body_active);
 
+        let leaving_clip = self
+            .last_net
+            .is_some_and(|last| self.policy.is_walk_clip(last));
         self.last_net = Some(net);
-
-        // The layout is the network's, asked of the network about to run, so a legacy gait and a
-        // mouth-family skill each see their own.
-        let family = self.policy.family(net);
-        let observation = Observation::build(
-            family,
-            &sensors.imu,
-            &sensors.positions,
-            &sensors.velocities,
-            &DEFAULT_POSITION,
-            &self.last_action,
-            &effective,
-        );
-
-        let action = self.policy.infer(&observation, net)?;
+        if let Net::Skill(index) = net
+            && let Some(frame) = self.policy.step_walk_clip(index, sensors)
+        {
+            let frame = frame.inspect_err(|_| self.active = None)?;
+            let active = self.active.as_mut().expect("selected the active skill");
+            if frame.finished {
+                active.remaining = 0.0;
+            }
+            active.chain = (active.chain - dt).max(0.0);
+            let targets = Observation::scatter_action(&frame.targets);
+            self.previous = Some(targets);
+            return Ok(Step {
+                targets,
+                label: if frame.preparing {
+                    format!("{label}:prepare").into()
+                } else {
+                    label
+                },
+                // The XL330 BAM actuator in this export was trained at P gain 200.
+                gain: 200,
+                busy: true,
+                drives_mouth: false,
+            });
+        }
 
         // Scale and gain follow the active state, recomputed every tick. "Standing tuning"
         // applies whenever the *effective* command is inside the standing threshold and the
@@ -961,6 +997,27 @@ impl Controller {
         };
         let scale = scale * scale_mult;
 
+        if leaving_clip && sensors.positions.iter().all(|p| p.is_finite()) {
+            // A clip target may have hit a travel limit. Start the gait's filter at
+            // the measured pose and express its feedback in the incoming gait's units.
+            self.seed_from_pose(&sensors.positions);
+            let inverse_scale = if scale == 0.0 { 0.0 } else { 1.0 / scale };
+            self.last_action = self
+                .last_action
+                .map(|v| (f64::from(v) * inverse_scale) as f32);
+        }
+        let family = self.policy.family(net);
+        let observation = Observation::build(
+            family,
+            &sensors.imu,
+            &sensors.positions,
+            &sensors.velocities,
+            &DEFAULT_POSITION,
+            &self.last_action,
+            &effective,
+        );
+
+        let action = self.policy.infer(&observation, net)?;
         let (mut targets, drives_mouth) = apply_action(&action, scale);
         self.last_action = feedback(&action, effective.mouth, scale);
 
